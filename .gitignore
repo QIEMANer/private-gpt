@@ -21,6 +21,7 @@ __pycache__/
 
 # unit tests / coverage reports
 /tests-results.xml
+/.test-runtime/
 /.coverage
 /coverage.xml
 /htmlcov/

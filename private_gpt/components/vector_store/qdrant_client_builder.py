@@ -1,7 +1,8 @@
+import asyncio
 import contextlib
 import logging
-import os
-from typing import Any
+import threading
+from typing import Any, cast
 
 from qdrant_client import (  # type: ignore[import-not-found]  # ty:ignore[unresolved-import]
     AsyncQdrantClient,
@@ -11,6 +12,50 @@ from qdrant_client import (  # type: ignore[import-not-found]  # ty:ignore[unres
 from private_gpt.settings.settings import Settings
 
 logger = logging.getLogger(__name__)
+
+
+class _SynchronizedLocalQdrantAdapter:
+    """Serialize every synchronous call made to a local Qdrant client."""
+
+    def __init__(self, client: QdrantClient, lock: threading.RLock) -> None:
+        self._client = client
+        self._lock = lock
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._client, name)
+        if not callable(attribute):
+            return attribute
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return attribute(*args, **kwargs)
+
+        return call
+
+
+class _LocalAsyncQdrantAdapter:
+    """Expose the synchronized local client through the async interface."""
+
+    def __init__(self, client: QdrantClient, lock: threading.RLock) -> None:
+        self._client = client
+        self._lock = lock
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._client, name)
+        if not callable(attribute):
+            return attribute
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            def invoke() -> Any:
+                with self._lock:
+                    return attribute(*args, **kwargs)
+
+            return await asyncio.to_thread(invoke)
+
+        return call
+
+    async def close(self) -> None:
+        """The owning QdrantClients instance closes the shared sync client."""
 
 
 class QdrantClients:
@@ -73,15 +118,22 @@ class QdrantClientBuilder:
 
             config = dict(config)
             config["path"] = str(resolve_data_path(config["path"]))
-            db_dir = config["path"]
-
-            # Local Qdrant uses one lock file for sync and async clients.
-            # Remove it between client construction using the resolved path.
-            client = QdrantClient(**config)
-            QdrantClientBuilder.clean_lock(db_dir=db_dir)
-
-            aclient = AsyncQdrantClient(**config)
-            QdrantClientBuilder.clean_lock(db_dir=db_dir)
+            # Async calls run in worker threads. Disabling SQLite's thread check
+            # is safe here because both adapters share the same serialization lock.
+            config["force_disable_check_same_thread"] = True
+            local_client = QdrantClient(**config)
+            local_lock = threading.RLock()
+            # QdrantLocal permits only one client per storage path. The patched
+            # vector store routes its async operations through this sync client
+            # in local mode, so adapt it instead of opening the path twice.
+            client = cast(
+                QdrantClient,
+                _SynchronizedLocalQdrantAdapter(local_client, local_lock),
+            )
+            aclient = cast(
+                AsyncQdrantClient,
+                _LocalAsyncQdrantAdapter(local_client, local_lock),
+            )
 
         else:
             client = QdrantClient(**config)
@@ -95,9 +147,3 @@ class QdrantClientBuilder:
     @staticmethod
     def is_local_path(config: dict[str, Any]) -> bool:
         return config.get("path") is not None
-
-    @staticmethod
-    def clean_lock(db_dir: str) -> None:
-        lock_file = os.path.join(db_dir, ".lock")
-        if os.path.exists(lock_file):
-            os.remove(lock_file)
